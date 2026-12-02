@@ -668,6 +668,7 @@ def move_entries_to_category(conn: sqlite3.Connection, entry_ids: List[int], cat
 
 def reset_uncategorized_entries_classification(conn: sqlite3.Connection, feed_id: Optional[int] = None):
     cursor = conn.cursor()
+    cutoff_14d = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=14)).isoformat()
     if feed_id is not None:
         cursor.execute("""
             UPDATE entries 
@@ -675,14 +676,16 @@ def reset_uncategorized_entries_classification(conn: sqlite3.Connection, feed_id
             WHERE feed_id = ? 
               AND category_id IN (SELECT id FROM categories WHERE is_default = 1)
               AND classified_at IS NOT NULL
-        """, (feed_id,))
+              AND fetched_at >= ?
+        """, (feed_id, cutoff_14d))
     else:
         cursor.execute("""
             UPDATE entries 
             SET classified_at = NULL 
             WHERE category_id IN (SELECT id FROM categories WHERE is_default = 1)
               AND classified_at IS NOT NULL
-        """)
+              AND fetched_at >= ?
+        """, (cutoff_14d,))
 
 def search_entries(
     conn: sqlite3.Connection,

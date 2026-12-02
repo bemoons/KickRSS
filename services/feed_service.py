@@ -75,7 +75,21 @@ def sync_reset_feed_categories_step1(feed_id: int):
             default_cat_id = crud.get_default_category(conn, feed_id)
             cursor = conn.cursor()
             cursor.execute("DELETE FROM categories WHERE feed_id = ? AND is_default = 0", (feed_id,))
-            cursor.execute("UPDATE entries SET category_id = ?, classified_at = NULL WHERE feed_id = ?", (default_cat_id, feed_id))
+            now_str = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            cursor.execute(
+                "UPDATE entries SET category_id = ?, classified_at = COALESCE(classified_at, ?) WHERE feed_id = ?",
+                (default_cat_id, now_str, feed_id)
+            )
+            cursor.execute("""
+                UPDATE entries
+                SET classified_at = NULL
+                WHERE id IN (
+                    SELECT id FROM entries
+                    WHERE feed_id = ?
+                    ORDER BY published_at DESC, id DESC
+                    LIMIT 200
+                )
+            """, (feed_id,))
             
             titles = []
             if need_classify:

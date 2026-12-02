@@ -964,6 +964,48 @@ def identify_duplicate_categories(category_names: List[str]) -> List[Dict[str, s
         logger.error(f"Error identifying duplicate categories: {e}", exc_info=True)
         return []
 
+def map_stale_categories_to_evergreen(stale_names: List[str], evergreen_names: List[str]) -> List[Dict[str, str]]:
+    """
+    Map each stale/inactive niche category to the closest active evergreen category.
+    """
+    if not stale_names or not evergreen_names:
+        return []
+
+    config = settings.get_ai_config("classify")
+    system_prompt = (
+        "你是一个 RSS 抽屉分类管理器。下面给出两组分类抽屉：\n"
+        "1. 【待撤销的冷门/过气抽屉】：这些抽屉近期已几乎没有新文章，需要撤销以保持目录精简。\n"
+        "2. 【保留的常青大类抽屉】：这些是当前活跃的核心分类抽屉。\n\n"
+        "请为每一个【待撤销抽屉】挑选一个语义最相近、最合适的【常青大类抽屉】作为归并目标（target）。\n"
+        "规则：\n"
+        "- target 必须严格从【常青大类抽屉】列表中原样选取（一字不差），如果确实完全不相关则填写 \"未归类\"。\n"
+        "- 每一个待撤销抽屉都必须给出一条映射记录。\n\n"
+        "请直接输出一个 JSON 对象，格式形如：\n"
+        "{\n"
+        "  \"merges\": [\n"
+        "    {\"source\": \"待撤销抽屉名A\", \"target\": \"常青大类抽屉名B\"}\n"
+        "  ]\n"
+        "}"
+    )
+
+    user_content = (
+        "【待撤销的冷门/过气抽屉】：\n" + "\n".join(stale_names) +
+        "\n\n【保留的常青大类抽屉】：\n" + "\n".join(evergreen_names)
+    )
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content},
+    ]
+
+    try:
+        content = call_chat_completion(config, messages)
+        data = json.loads(content)
+        return data.get("merges", [])
+    except Exception as e:
+        logger.error(f"Error mapping stale categories to evergreen: {e}", exc_info=True)
+        return []
+
 def clean_think_block(text: str) -> str:
     text = re.sub(r'(?s)<think>.*?</think>', '', text)
     return re.sub(r'(?s)<think>.*$', '', text)

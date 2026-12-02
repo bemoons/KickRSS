@@ -24,75 +24,78 @@ def run_maintenance_for_feed(feed_id: int) -> list[dict]:
             
         recent_uncategorized = crud.get_recent_uncategorized_entries(conn, feed_id, days=14)
         
-    if not recent_uncategorized:
-        logger.info(f"No recent uncategorized entries for feed {feed_id}")
-        return []
-        
-    logger.info(f"Found {len(recent_uncategorized)} recent uncategorized entries for feed {feed_id}")
-    
-    # Format entries for AI
-    entries_list = [{"id": row["id"], "title": row["title"]} for row in recent_uncategorized]
-    
-    # Call AI to identify clusters/topics
-    promotions = ai.identify_promotable_topics(entries_list, promote_threshold)
-    
     results = []
-    if not promotions:
-        logger.info(f"AI identified no topics for promotion for feed {feed_id}")
-        return []
+    if recent_uncategorized:
+        logger.info(f"Found {len(recent_uncategorized)} recent uncategorized entries for feed {feed_id}")
         
-    for promo in promotions:
-        category_name = promo.get("category_name", "").strip()
-        entry_ids = promo.get("entry_ids", [])
+        # Format entries for AI
+        entries_list = [{"id": row["id"], "title": row["title"]} for row in recent_uncategorized]
         
-        if not category_name or category_name == "未归类" or not entry_ids:
-            continue
-            
-        # Ensure entry_ids is a list of ints and actually belong to the recent list
-        valid_ids = []
-        allowed_ids = {item["id"] for item in entries_list}
-        for eid in entry_ids:
-            try:
-                int_id = int(eid)
-                if int_id in allowed_ids:
-                    valid_ids.append(int_id)
-            except (ValueError, TypeError):
-                continue
+        # Call AI to identify clusters/topics
+        promotions = ai.identify_promotable_topics(entries_list, promote_threshold)
+        
+        if not promotions:
+            logger.info(f"AI identified no topics for promotion for feed {feed_id}")
+        else:
+            for promo in promotions:
+                category_name = promo.get("category_name", "").strip()
+                entry_ids = promo.get("entry_ids", [])
                 
-        if len(valid_ids) < promote_threshold:
-            logger.info(f"Skipping promotion of '{category_name}' because valid entry count ({len(valid_ids)}) is below threshold ({promote_threshold})")
-            continue
-            
-        logger.info(f"Promoting category '{category_name}' with {len(valid_ids)} entries for feed {feed_id}")
-        
-        # Save to DB and move entries
-        with db.get_db() as conn:
-            cursor = conn.cursor()
-            # Check if category exists
-            cursor.execute("SELECT id FROM categories WHERE feed_id = ? AND name = ?", (feed_id, category_name))
-            row = cursor.fetchone()
-            if row:
-                category_id = row["id"]
-            else:
-                now_str = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                cursor.execute(
-                    "INSERT INTO categories (feed_id, name, is_default, created_at) VALUES (?, ?, 0, ?)",
-                    (feed_id, category_name, now_str)
-                )
-                category_id = cursor.lastrowid
+                if not category_name or category_name == "未归类" or not entry_ids:
+                    continue
+                    
+                # Ensure entry_ids is a list of ints and actually belong to the recent list
+                valid_ids = []
+                allowed_ids = {item["id"] for item in entries_list}
+                for eid in entry_ids:
+                    try:
+                        int_id = int(eid)
+                        if int_id in allowed_ids:
+                            valid_ids.append(int_id)
+                    except (ValueError, TypeError):
+                        continue
+                        
+                if len(valid_ids) < promote_threshold:
+                    logger.info(f"Skipping promotion of '{category_name}' because valid entry count ({len(valid_ids)}) is below threshold ({promote_threshold})")
+                    continue
+                    
+                logger.info(f"Promoting category '{category_name}' with {len(valid_ids)} entries for feed {feed_id}")
                 
-            moved = crud.move_entries_to_category(conn, valid_ids, category_id)
-            
-        results.append({
-            "category_name": category_name,
-            "category_id": category_id,
-            "moved_count": moved
-        })
+                # Save to DB and move entries
+                with db.get_db() as conn:
+                    cursor = conn.cursor()
+                    # Check if category exists
+                    cursor.execute("SELECT id FROM categories WHERE feed_id = ? AND name = ?", (feed_id, category_name))
+                    row = cursor.fetchone()
+                    if row:
+                        category_id = row["id"]
+                    else:
+                        now_str = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                        cursor.execute(
+                            "INSERT INTO categories (feed_id, name, is_default, created_at) VALUES (?, ?, 0, ?)",
+                            (feed_id, category_name, now_str)
+                        )
+                        category_id = cursor.lastrowid
+                        
+                    moved = crud.move_entries_to_category(conn, valid_ids, category_id)
+                    
+                results.append({
+                    "category_name": category_name,
+                    "category_id": category_id,
+                    "moved_count": moved
+                })
+    else:
+        logger.info(f"No recent uncategorized entries for feed {feed_id}")
         
     try:
         merge_duplicate_categories(feed_id)
     except Exception as me:
         logger.error(f"Failed to merge duplicate categories for feed {feed_id}: {me}", exc_info=True)
+
+    try:
+        retire_stale_categories(feed_id)
+    except Exception as re_err:
+        logger.error(f"Failed to retire stale categories for feed {feed_id}: {re_err}", exc_info=True)
         
     try:
         clean_empty_categories(feed_id)
@@ -144,6 +147,112 @@ def merge_duplicate_categories(feed_id: int):
                 
             # Update local map to reflect the deletion
             del cat_map[source_name]
+
+def retire_stale_categories(feed_id: int):
+    """
+    Retire inactive/outdated niche categories (older than 14 days)
+    and merge their entries into the closest evergreen category via AI.
+    """
+    logger.info(f"Checking stale categories to retire for feed {feed_id}")
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    now_str = now_utc.isoformat()
+    cutoff_14d = (now_utc - datetime.timedelta(days=14)).isoformat()
+    cutoff_7d = (now_utc - datetime.timedelta(days=7)).isoformat()
+
+    with db.get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT c.id, c.name, COALESCE(c.created_at, '') as created_at,
+                   SUM(CASE WHEN e.fetched_at >= ? THEN 1 ELSE 0 END) as d14,
+                   SUM(CASE WHEN e.fetched_at >= ? THEN 1 ELSE 0 END) as d7
+            FROM categories c
+            LEFT JOIN entries e ON e.category_id = c.id
+            WHERE c.feed_id = ? AND c.is_default = 0
+            GROUP BY c.id
+        """, (cutoff_14d, cutoff_7d, feed_id))
+        rows = cursor.fetchall()
+        default_cat_id = crud.get_default_category(conn, feed_id)
+
+    if len(rows) <= 3:
+        return
+
+    stats = []
+    total_14d = 0
+    for r in rows:
+        d14 = r["d14"] or 0
+        d7 = r["d7"] or 0
+        created_at = r["created_at"] or ""
+        total_14d += d14
+        stats.append({
+            "id": r["id"],
+            "name": r["name"],
+            "created_at": created_at,
+            "d14": d14,
+            "d7": d7,
+            "is_old": bool(created_at and created_at < cutoff_14d),
+            "retire": False,
+        })
+
+    keep_count = len(stats)
+    for s in stats:
+        if not s["is_old"]:
+            continue
+        is_abs_low = s["d14"] < 3 or (s["d7"] == 0 and s["d14"] < 12)
+        is_rel_low = total_14d >= 100 and s["d14"] < 15 and (s["d14"] / total_14d) < 0.01
+        if (is_abs_low or is_rel_low) and keep_count > 3:
+            s["retire"] = True
+            keep_count -= 1
+
+    max_evergreen = 12
+    if keep_count > max_evergreen:
+        excess = [s for s in stats if not s["retire"] and s["is_old"]]
+        excess.sort(key=lambda x: x["d14"])
+        for s in excess:
+            if keep_count <= max_evergreen:
+                break
+            s["retire"] = True
+            keep_count -= 1
+
+    stale_list = [s for s in stats if s["retire"]]
+    evergreen_list = [s for s in stats if not s["retire"]]
+    if not stale_list or not evergreen_list:
+        return
+
+    evergreen_names = [s["name"] for s in evergreen_list]
+    evergreen_map = {s["name"]: s["id"] for s in evergreen_list}
+    evergreen_lower = {s["name"].lower(): s["id"] for s in evergreen_list}
+    stale_names = [s["name"] for s in stale_list]
+
+    mappings = ai.map_stale_categories_to_evergreen(stale_names, evergreen_names)
+    target_by_source = {
+        m.get("source", "").strip(): m.get("target", "").strip()
+        for m in mappings if m.get("source") and m.get("target")
+    }
+
+    with db.get_db() as conn:
+        cursor = conn.cursor()
+        for s in stale_list:
+            tgt_name = target_by_source.get(s["name"], "")
+            target_id = default_cat_id
+            target_label = "未归类"
+            if tgt_name and tgt_name != "未归类":
+                if tgt_name in evergreen_map:
+                    target_id = evergreen_map[tgt_name]
+                    target_label = tgt_name
+                elif tgt_name.lower() in evergreen_lower:
+                    target_id = evergreen_lower[tgt_name.lower()]
+                    target_label = tgt_name
+
+            logger.info(
+                f"Retiring stale category '{s['name']}' (id={s['id']}, d14={s['d14']}, d7={s['d7']}) "
+                f"-> merging into '{target_label}' (id={target_id}) for feed {feed_id}"
+            )
+            cursor.execute(
+                "UPDATE entries SET category_id = ?, classified_at = COALESCE(classified_at, ?) WHERE category_id = ?",
+                (target_id, now_str, s["id"])
+            )
+            cursor.execute("DELETE FROM categories WHERE id = ?", (s["id"],))
+        conn.commit()
 
 def clean_empty_categories(feed_id: int):
     """
